@@ -294,10 +294,12 @@ def encode_level(img, fmt):
 
 # ---- Tegra X1 block linear: GOB = 64 bytes x 8 rows (512 bytes)
 def block_height(h_blocks):
-    bh = 16
-    while bh > 1 and h_blocks <= (bh // 2) * 8:
-        bh //= 2
-    return bh
+    # NVN's choice for mip 0 (as in the tegra_swizzle crate): based on 1.5x the height in blocks.
+    h = h_blocks + h_blocks // 2
+    for bh, need in ((16, 128), (8, 64), (4, 32), (2, 16)):
+        if h >= need:
+            return bh
+    return 1
 
 
 def level_size(w_blocks, h_blocks, bpb):
