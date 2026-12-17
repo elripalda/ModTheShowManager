@@ -208,7 +208,7 @@ class Tex:
         for c in sorted(e['recs'], key=lambda c: c['rel']):
             out = bytearray()
             for (mw, mh), size in c['plan']:
-                lv = img if (mw, mh) == img.size else img.resize((mw, mh), Image.LANCZOS)
+                lv = img if (mw, mh) == img.size else _resize(img, (mw, mh))
                 data = encode_level(lv, e['fmt'])
                 out += data + bytes(size - len(data))
             out += bytes(c['usize'] - len(out))
@@ -265,6 +265,11 @@ def pack(raw):
         out += struct.pack('<I', len(b)) + b
     return bytes(out)
 
+def _resize(img, size):
+    """Resizes each channel on its own. Pillow's RGBA resize weights colour by alpha, which turns the colour of
+    alpha-0 pixels black in every smaller mip level. Normal maps keep their data in pixels with alpha 0."""
+    from PIL import Image
+    return Image.merge('RGBA', [b.resize(size, Image.LANCZOS) for b in img.split()])
 
 def encode_level(img, fmt):
     """One level, encoded and swizzled."""
