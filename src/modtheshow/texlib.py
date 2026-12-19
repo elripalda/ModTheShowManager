@@ -161,7 +161,7 @@ class Tex:
         tops = {c['slot']: struct.unpack_from('<I', d, o + 0xD0 + c['slot'] * 0x14 + 0x10)[0] >> 24 for c in e['recs']}
         e['w'], e['h'], e['mips'] = size[0], size[1], e['mips'] + add
         _, bpb, bs, _ = FORMATS[e['fmt']]
-        sizes = [level_size(_div(max(1, e['w'] >> m), bs), _div(max(1, e['h'] >> m), bs), bpb)
+        sizes = [level_size(_div(max(1, e['w'] >> m), bs), _div(max(1, e['h'] >> m), bs), bpb, _div(e['h'], bs))
                  for m in range(e['mips'])]
         chunks, i = [], 0
         while i < 2 and len(sizes) > i + 1 and sizes[i] >= 65536:
@@ -207,9 +207,11 @@ class Tex:
         packed = []
         for c in sorted(e['recs'], key=lambda c: c['rel']):
             out = bytearray()
-            for (mw, mh), size in c['plan']:
+            for i, ((mw, mh), size) in enumerate(c['plan']):
                 lv = img if (mw, mh) == img.size else img.resize((mw, mh), Image.LANCZOS)
-                data = encode_level(lv, e['fmt'])
+                m = c['start'] + i                      # a level of the mip chain is laid out from mip 0's height
+                chained = (mw, mh) == (max(1, e['w'] >> m), max(1, e['h'] >> m))
+                data = encode_level(lv, e['fmt'], e['h'] if chained else None)
                 out += data + bytes(size - len(data))
             out += bytes(c['usize'] - len(out))
             packed.append((c, pack(bytes(out))))
@@ -266,8 +268,9 @@ def pack(raw):
     return bytes(out)
 
 
-def encode_level(img, fmt):
-    """One level, encoded and swizzled."""
+def encode_level(img, fmt, top_height=None):
+    """One level, encoded and swizzled. top_height: the height in pixels of the texture's mip 0 when this is a
+    smaller level."""
     from PIL import Image
     codec, bpb, bs, _ = FORMATS[fmt]
     w, h = img.size
@@ -289,19 +292,25 @@ def encode_level(img, fmt):
             n = min(STRIP, hb - y)
             parts.append(enc(img.crop((0, y * 4, wb * 4, (y + n) * 4)).tobytes('raw', 'RGBA'), wb * 4, n * 4))
         lin = b''.join(parts)
-    return swizzle(lin, wb, hb, bpb)
+    return swizzle(lin, wb, hb, bpb, top_height and _div(top_height, bs))
 
 
 # ---- Tegra X1 block linear: GOB = 64 bytes x 8 rows (512 bytes)
-def block_height(h_blocks):
-    bh = 16
+def block_height(h_blocks, top_blocks=None):
+    """GOBs per block of a level, as in the tegra_swizzle crate. top_blocks: the height in blocks of the texture's
+    mip 0 when this is a smaller level."""
+    # NVN's choice for mip 0: based on 1.5x the height in blocks.
+    h = h_blocks if top_blocks is None else top_blocks
+    h += h // 2
+    bh = next((b for b, need in ((16, 128), (8, 64), (4, 32), (2, 16)) if h >= need), 1)
+    # A smaller level starts from mip 0's block height and halves while half a block still covers its rows.
     while bh > 1 and h_blocks <= (bh // 2) * 8:
         bh //= 2
     return bh
 
 
-def level_size(w_blocks, h_blocks, bpb):
-    bh = block_height(h_blocks)
+def level_size(w_blocks, h_blocks, bpb, top_blocks=None):
+    bh = block_height(h_blocks, top_blocks)
     return _div(w_blocks * bpb, 64) * 64 * _div(h_blocks, 8 * bh) * 8 * bh
 
 
@@ -310,7 +319,8 @@ def levels(e):
     if e['fmt'] not in FORMATS:
         return None
     _, bpb, bs, _ = FORMATS[e['fmt']]
-    sizes = [level_size(_div(max(1, e['w'] >> m), bs), _div(max(1, e['h'] >> m), bs), bpb) for m in range(e['mips'])]
+    sizes = [level_size(_div(max(1, e['w'] >> m), bs), _div(max(1, e['h'] >> m), bs), bpb, _div(e['h'], bs))
+             for m in range(e['mips'])]
     if sum(sizes) == e['usize']:
         return sizes
     if sizes[0] == e['usize']:
@@ -322,10 +332,10 @@ def chunk_plan(e, c):
     """[((width, height), byte size), ...] of the levels a chunk holds, or None when it is not understood."""
     _, bpb, bs, _ = FORMATS[e['fmt']]
 
-    def lv(w, h):
-        return (w, h), level_size(_div(w, bs), _div(h, bs), bpb)
+    def lv(w, h, top=None):
+        return (w, h), level_size(_div(w, bs), _div(h, bs), bpb, top and _div(top, bs))
 
-    chain = [lv(max(1, e['w'] >> m), max(1, e['h'] >> m)) for m in range(e['mips'])]
+    chain = [lv(max(1, e['w'] >> m), max(1, e['h'] >> m), e['h']) for m in range(e['mips'])]
     plan = chain[c['start']:c['start'] + c['count']]
     if len(plan) == c['count'] and sum(p[1] for p in plan) == c['usize']:
         return plan
@@ -351,12 +361,13 @@ def _addr(x, y, width_bytes, bh):
 _MAPS = {}
 
 
-def _index_map(w_blocks, h_blocks, bpb):
+def _index_map(w_blocks, h_blocks, bpb, top_blocks=None):
     """For every byte of the linear image, its offset in the swizzled one (numpy, cached per size)."""
-    key = (w_blocks, h_blocks, bpb)
+    bh = block_height(h_blocks, top_blocks)
+    key = (w_blocks, h_blocks, bpb, bh)
     m = _MAPS.get(key)
     if m is None:
-        wb, bh = w_blocks * bpb, block_height(h_blocks)
+        wb = w_blocks * bpb
         gobs_x = _div(wb, 64)
         y = np.arange(h_blocks, dtype=np.int64)[:, None]
         x = np.arange(wb, dtype=np.int64)[None, :]
@@ -369,14 +380,14 @@ def _index_map(w_blocks, h_blocks, bpb):
     return m
 
 
-def deswizzle(data, w_blocks, h_blocks, bpb=16):
+def deswizzle(data, w_blocks, h_blocks, bpb=16, top_blocks=None):
     if np is not None:
         src = np.frombuffer(data, dtype=np.uint8)
-        need = level_size(w_blocks, h_blocks, bpb)
+        need = level_size(w_blocks, h_blocks, bpb, top_blocks)
         if len(src) < need:
             src = np.concatenate([src, np.zeros(need - len(src), np.uint8)])
-        return src[_index_map(w_blocks, h_blocks, bpb)].tobytes()
-    wb, bh = w_blocks * bpb, block_height(h_blocks)
+        return src[_index_map(w_blocks, h_blocks, bpb, top_blocks)].tobytes()
+    wb, bh = w_blocks * bpb, block_height(h_blocks, top_blocks)
     step = math.gcd(16, wb)
     out = bytearray(wb * h_blocks)
     for y in range(h_blocks):
@@ -386,14 +397,14 @@ def deswizzle(data, w_blocks, h_blocks, bpb=16):
     return bytes(out)
 
 
-def swizzle(linear, w_blocks, h_blocks, bpb=16):
+def swizzle(linear, w_blocks, h_blocks, bpb=16, top_blocks=None):
     if np is not None:
-        out = np.zeros(level_size(w_blocks, h_blocks, bpb), np.uint8)
-        out[_index_map(w_blocks, h_blocks, bpb)] = np.frombuffer(linear, dtype=np.uint8)
+        out = np.zeros(level_size(w_blocks, h_blocks, bpb, top_blocks), np.uint8)
+        out[_index_map(w_blocks, h_blocks, bpb, top_blocks)] = np.frombuffer(linear, dtype=np.uint8)
         return out.tobytes()
-    wb, bh = w_blocks * bpb, block_height(h_blocks)
+    wb, bh = w_blocks * bpb, block_height(h_blocks, top_blocks)
     step = math.gcd(16, wb)
-    out = bytearray(level_size(w_blocks, h_blocks, bpb))
+    out = bytearray(level_size(w_blocks, h_blocks, bpb, top_blocks))
     for y in range(h_blocks):
         for x in range(0, wb, step):
             a = _addr(x, y, wb, bh)
